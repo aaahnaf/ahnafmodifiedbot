@@ -1,5 +1,18 @@
 "use strict";
 
+// Run as a supervised pair: this file first starts a tiny supervisor, which
+// forks THIS file again as the worker (BOT_WORKER=1). If the worker ever crashes,
+// runs out of memory or hangs, the supervisor restarts it. Set NO_SUPERVISOR=1 to
+// run everything in a single process instead.
+if (
+  require.main === module &&
+  process.env.BOT_WORKER !== "1" &&
+  process.env.NO_SUPERVISOR !== "1"
+) {
+  require("./supervisor").run(__filename);
+  return;
+}
+
 const { addLog, getLogs } = require("./logger");
 const mineflayer = require("mineflayer");
 const { Movements, pathfinder, goals } = require("mineflayer-pathfinder");
@@ -14,7 +27,7 @@ const https = require("https");
 // ============================================================
 const app = express();
 app.use(express.json());
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000; // Number(): "5000" + 1 would be "50001"
 
 // Bot state tracking
 let botState = {
@@ -1110,10 +1123,12 @@ app.post("/command", express.json(), (req, res) => {
 const server = app.listen(PORT, "0.0.0.0", () => {
   addLog(`[Server] HTTP server started on port ${server.address().port} `);
 });
+let portRetries = 0;
 server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    const fallbackPort = PORT + 1;
-    addLog(`[Server] Port ${PORT} in use - trying port ${fallbackPort} `);
+  if (err.code === "EADDRINUSE" && portRetries < 10) {
+    portRetries++;
+    const fallbackPort = PORT + portRetries;
+    addLog(`[Server] Port in use - trying port ${fallbackPort} `);
     server.listen(fallbackPort, "0.0.0.0");
   } else {
     addLog(`[Server] HTTP server error: ${err.message} `);
@@ -1145,9 +1160,10 @@ function startSelfPing() {
   setInterval(() => {
     const protocol = renderUrl.startsWith("https") ? https : http;
     protocol
-      .get(`${renderUrl}/ping`, (res) => {
-        // Silent success
+      .get(`${renderUrl}/ping`, { timeout: 15000 }, (res) => {
+        res.resume(); // drain so the socket is released
       })
+      .on("timeout", function () { this.destroy(); })
       .on("error", (err) => {
         addLog(`[KeepAlive] Self-ping failed: ${err.message}`);
       });
@@ -1165,9 +1181,33 @@ setInterval(
     const mem = process.memoryUsage();
     const heapMB = (mem.heapUsed / 1024 / 1024).toFixed(2);
     addLog(`[Memory] Heap: ${heapMB} MB`);
+    // Years-long uptime guard: if memory keeps climbing, recycle the worker
+    // BEFORE it runs out of memory. Only when supervised (it will be restarted).
+    if (process.send && mem.heapUsed / 1024 / 1024 > 450) {
+      highMemChecks++;
+      if (highMemChecks >= 3) {
+        addLog("[Memory] Heap stayed above 450 MB - recycling worker", "error");
+        gracefulExit(0);
+      }
+    } else {
+      highMemChecks = 0;
+    }
   },
   5 * 60 * 1000,
 );
+let highMemChecks = 0;
+
+// Heartbeat to the supervisor. It runs on this process's event loop, so if the
+// loop ever wedges the heartbeats stop and the supervisor kills + restarts us.
+if (process.send) {
+  setInterval(() => {
+    try { if (process.connected) process.send({ type: "heartbeat" }); } catch (_) {}
+  }, 10000);
+  process.on("disconnect", () => {
+    addLog("[System] Supervisor went away - shutting down");
+    gracefulExit(0);
+  });
+}
 
 // ============================================================
 // BOT CREATION VIA THE AUTHORITATIVE CONNECTION MANAGER
@@ -1245,13 +1285,15 @@ const { ConnectionManager, STATES } = require("./connectionManager");
 const manager = new ConnectionManager({
   createFn: buildBot,
   log: (level, msg) => addLog(msg, level === "error" ? "error" : undefined),
+  autoReconnect: config.utils["auto-reconnect"] !== false,
   retry: {
+    idleTimeoutMs: config.utils["idle-timeout"] || 90000,
     baseDelayMs: config.utils["auto-reconnect-delay"] || 3000,
     maxDelayMs: config.utils["max-reconnect-delay"] || 60000,
     minDelayMs: config.utils["min-reconnect-delay"] || 2000,
     jitterRatio: config.utils["reconnect-jitter-ratio"],
     throttlePenaltyMs: config.utils["throttle-penalty-delay"] || 60000,
-    connectTimeoutMs: config.utils["connection-timeout"] || 150000,
+    connectTimeoutMs: config.utils["connection-timeout"] || 90000,
     stableAfterMs: config.utils["stable-after"] || 30000,
   },
   hooks: {
@@ -1830,6 +1872,8 @@ function bedModule(currentBot, mcData) {
 // Chat module
 // Forwards chat to Discord when discord.events.chat is enabled.
 function chatModule(currentBot) {
+  let lastGreetAt = 0;
+  const greetedAt = new Map();
   currentBot.on("chat", (username, message) => {
     if (!isBotCurrent(currentBot) || username === currentBot.username) return;
 
@@ -1845,8 +1889,18 @@ function chatModule(currentBot) {
       }
 
       if (config.chat && config.chat.respond) {
-        const lowerMsg = message.toLowerCase();
-        if (lowerMsg.includes("hello") || lowerMsg.includes("hi")) {
+        // Whole-word match + cooldowns: the old substring match ("hi" in "this")
+        // made the bot answer almost every message, which triggers server
+        // anti-spam kicks - a classic cause of "keeps disconnecting".
+        const nowT = Date.now();
+        if (
+          /\b(hello|hi|hey)\b/i.test(message) &&
+          nowT - lastGreetAt > 15000 &&
+          nowT - (greetedAt.get(username) || 0) > 60000
+        ) {
+          lastGreetAt = nowT;
+          greetedAt.set(username, nowT);
+          if (greetedAt.size > 200) greetedAt.clear();
           currentBot.chat(`Hello, ${username}!`);
         }
         if (message.startsWith("!tp ")) {
@@ -1870,12 +1924,14 @@ const rl = readline.createInterface({
   terminal: false,
 });
 
+rl.on("error", () => {});
+process.stdin.on("error", () => {});
 rl.on("line", (line) => {
   if (!bot || !botState.connected) {
     addLog("[Console] Bot not connected");
     return;
   }
-
+  try {
   const trimmed = line.trim();
   if (trimmed.startsWith("say ")) {
     bot.chat(trimmed.slice(4));
@@ -1887,6 +1943,9 @@ rl.on("line", (line) => {
     );
   } else {
     bot.chat(trimmed);
+  }
+  } catch (e) {
+    addLog(`[Console] Error: ${e.message}`, "warn");
   }
 });
 
@@ -1994,11 +2053,13 @@ process.on("uncaughtException", (err) => {
     addLog("[FATAL] Known network/protocol error - recovering via manager...");
     // If the current generation is wedged, end it; its 'end' event flows through
     // the manager which schedules exactly ONE retry. Safe no-op otherwise.
-    try {
-      if (manager.bot) manager.bot.end("uncaughtNetworkError");
-    } catch (_) {}
+    try { manager.recover(`network exception: ${msg}`); } catch (_) {}
     return;
   }
+
+  // Unknown exception: the current connection may be in a corrupted state, so
+  // cycle it through the manager (backoff-protected) instead of limping on.
+  try { manager.recover(`uncaught exception: ${msg}`); } catch (_) {}
 
   // Non-network exceptions may mean corrupted state. One occurrence: keep going.
   // Repeated occurrences within 60s: exit cleanly so the supervisor restarts us.
@@ -2020,9 +2081,7 @@ process.on("unhandledRejection", (reason) => {
   recordError({ type: "rejection", message: msg });
   if (isTransientNetworkError(msg)) {
     addLog("[FATAL] Network rejection - verifying connection via manager...");
-    try {
-      if (manager.bot) manager.bot.end("unhandledRejection");
-    } catch (_) {}
+    try { manager.recover(`network rejection: ${msg}`); } catch (_) {}
   }
 });
 

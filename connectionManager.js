@@ -72,6 +72,17 @@ function classifyDisconnect(text) {
 // generation-safe under both production and fast-timer test configurations.
 const CT_TICK_MS = 25;
 
+// Close a bot as hard as possible: polite end() first, then destroy the raw
+// socket so a half-open connection can never leak a file descriptor/timers.
+function hardClose(b, reason) {
+  if (!b) return;
+  try { b.end && b.end(reason); } catch (_) { /* already dead */ }
+  try {
+    const sock = b._client && b._client.socket;
+    if (sock && typeof sock.destroy === "function") sock.destroy();
+  } catch (_) { /* already dead */ }
+}
+
 class ConnectionManager {
   /**
    * @param {object} opts
@@ -98,7 +109,16 @@ class ConnectionManager {
       // Grace period allowed for the protocol 'end' event to arrive after a
       // kicked/error event before the watchdog settles the generation itself.
       endWatchdogMs: num(r.endWatchdogMs, 5000),
+      // No inbound packet at all for this long on an ONLINE session => the socket is
+      // dead (half-open TCP, NAT drop, laptop sleep). Vanilla sends keep-alives
+      // every ~15s, so 90s of silence is never a healthy connection.
+      idleTimeoutMs: num(r.idleTimeoutMs, 90000),
+      idleCheckMs: num(r.idleCheckMs, 5000),
+      // Global self-healing watchdog: detects a manager that is stuck in a state.
+      watchdogIntervalMs: num(r.watchdogIntervalMs, 15000),
     };
+    this.autoReconnect = opts.autoReconnect !== false;
+    this._watchdog = null;
     this.hooks = opts.hooks || {};
 
     this.state = STATES.STOPPED;
@@ -164,7 +184,7 @@ class ConnectionManager {
       // Stale-event protection is provided by the per-ctx settled flag plus the
       // generation check in each handler, so no duplicate retry can occur even if
       // a dead socket still emits events after end().
-      b.end && b.end("managerCleanup");
+      hardClose(b, "managerCleanup");
     } catch (_) { /* socket may already be dead */ }
   }
 
@@ -193,12 +213,16 @@ class ConnectionManager {
       return;
     }
     this._clearReconnectTimer();
+    this._ensureWatchdog();
     this._beginAttempt();
   }
 
   stop() {
     // Manual stop: cancel retries and disconnect cleanly. No auto-reconnect until start().
     this._log("info", "[Bot] Stopping (manual)");
+    // Flip state FIRST: b.end() may emit 'end' synchronously, and with the old
+    // order that settled the generation and scheduled a retry behind our back.
+    this.state = STATES.STOPPED;
     this._clearReconnectTimer();
     this._clearAllCtxTimers();
     this._teardownBot(this.generation);
@@ -244,6 +268,10 @@ class ConnectionManager {
       bot: null,
       settled: false,
       spawned: false,
+      stable: false,
+      startedAt: Date.now(),
+      lastPacketAt: Date.now(),
+      idleTimer: null,
       connectTimer: null,
       stableTimer: null,
       endWatchdog: null,
@@ -290,6 +318,7 @@ class ConnectionManager {
           if (this.state !== STATES.ONLINE) return;
           if (Date.now() < ctx.stableDeadline) { armStableTick(); return; }
           if (this.attempt !== 0) this._log("info", "[Bot] Connection stable - retry counter reset");
+          ctx.stable = true;
           this.attempt = 0;
           this.lastError = null;
           try { if (this.hooks.onStable) this.hooks.onStable(b); } catch (e) {
@@ -298,6 +327,7 @@ class ConnectionManager {
         }, tickMs);
       };
       armStableTick();
+      this._armIdleWatchdog(ctx, b);
       try { if (this.hooks.onConnected) this.hooks.onConnected(b); } catch (e) {
         this._log("error", `[Bot] onConnected hook error: ${e.message}`);
       }
@@ -413,6 +443,81 @@ class ConnectionManager {
     if (ctx.connectTimer) { clearTimeout(ctx.connectTimer); ctx.connectTimer = null; }
     if (ctx.stableTimer) { clearTimeout(ctx.stableTimer); ctx.stableTimer = null; }
     if (ctx.endWatchdog) { clearTimeout(ctx.endWatchdog); ctx.endWatchdog = null; }
+    if (ctx.idleTimer) { clearInterval(ctx.idleTimer); ctx.idleTimer = null; }
+  }
+
+  _armIdleWatchdog(ctx, b) {
+    // Only possible with a real mineflayer bot (mock bots have no _client).
+    const client = b && b._client;
+    if (!client || typeof client.on !== "function") return;
+    ctx.lastPacketAt = Date.now();
+    try { client.on("packet", () => { ctx.lastPacketAt = Date.now(); }); } catch (_) { return; }
+    ctx.idleTimer = setInterval(() => {
+      if (ctx.settled || ctx.gen !== this.generation) {
+        if (ctx.idleTimer) { clearInterval(ctx.idleTimer); ctx.idleTimer = null; }
+        return;
+      }
+      const silentFor = Date.now() - ctx.lastPacketAt;
+      if (silentFor > this.retry.idleTimeoutMs) {
+        this._log("warn", `[Bot] No packets for ${Math.round(silentFor / 1000)}s - connection is dead, reconnecting`);
+        this._settleCtx(ctx, { type: "idle-timeout", message: `No packets for ${Math.round(silentFor / 1000)}s (ping timeout)`, category: "network" });
+      }
+    }, this.retry.idleCheckMs);
+    if (ctx.idleTimer.unref) ctx.idleTimer.unref();
+  }
+
+  /* ---------------- self-healing watchdog ---------------- */
+
+  _ensureWatchdog() {
+    if (this._watchdog) return;
+    this._watchdog = setInterval(() => this._healthCheck(), this.retry.watchdogIntervalMs);
+    if (this._watchdog.unref) this._watchdog.unref();
+  }
+
+  // Runs forever. If the state machine is ever stuck (lost timer, orphaned
+  // generation, impossible state) this forces it back onto the retry path.
+  _healthCheck() {
+    try {
+      const now = Date.now();
+      if (this.state === STATES.CONNECTING) {
+        const ctx = this._ctxs.get(this.generation);
+        if (!ctx || ctx.settled) {
+          this._log("warn", "[Watchdog] CONNECTING with no live generation - restarting attempt");
+          this.attempt += 1;
+          this._beginAttempt();
+        } else if (!ctx.spawned && now - ctx.startedAt > this.retry.connectTimeoutMs + 30000) {
+          this._log("warn", "[Watchdog] Connect attempt overran its deadline - aborting it");
+          this._settleCtx(ctx, { type: "watchdog", message: "Connect attempt overran deadline", category: "timeout" });
+        }
+      } else if (this.state === STATES.WAITING_TO_RECONNECT) {
+        if (!this._reconnectTimer || (this.nextRetryIn && now > this.nextRetryIn + 30000)) {
+          this._log("warn", "[Watchdog] Retry timer lost or late - starting attempt now");
+          this._clearReconnectTimer();
+          this._beginAttempt();
+        }
+      } else if (this.state === STATES.ONLINE) {
+        if (!this.bot) {
+          this._log("warn", "[Watchdog] ONLINE without a bot instance - reconnecting");
+          this.attempt += 1;
+          this._beginAttempt();
+        }
+      }
+    } catch (e) {
+      this._log("error", `[Watchdog] health check error: ${e && e.message}`);
+    }
+  }
+
+  /**
+   * Force the current connection to be treated as dead and go through the normal
+   * backoff/retry path. Safe to call at any time (no-op when not connecting/online).
+   */
+  recover(reason) {
+    if (this.state !== STATES.CONNECTING && this.state !== STATES.ONLINE) return false;
+    const ctx = this._ctxs.get(this.generation);
+    if (!ctx || ctx.settled) return false;
+    this._log("warn", `[Bot] Forced recovery: ${reason}`);
+    this._settleCtx(ctx, { type: "recover", message: String(reason || "forced recovery"), category: "network" });
+    return true;
   }
 
   _settleCtx(ctx, info) {
@@ -436,7 +541,7 @@ class ConnectionManager {
         // listeners (auto-auth, chat forwarding, gamemode detection) to the same
         // emitter, and wiping them can break protocol/socket cleanup. Stale-event
         // protection comes from the per-ctx settled flag + generation checks.
-        b.end && b.end("managerCleanup");
+        hardClose(b, "managerCleanup");
       } catch (_) { /* socket may already be dead */ }
     }
 
@@ -450,8 +555,12 @@ class ConnectionManager {
     // ONE kick+end). Correct semantics: a completed session resets the counter
     // only once it proved itself STABLE (the stableTimer), which already does
     // `this.attempt = 0`. Settling merely records that the session ended.
-    if (!wasOnline) {
-      this.attempt += 1; // failed attempt (never spawned) — grow the backoff
+    // A session only counts as healthy once it survived stableAfterMs (ctx.stable).
+    // Sessions that spawn and then die/get kicked immediately MUST still grow the
+    // backoff, otherwise a "join, get kicked, rejoin" loop hammers the server every
+    // base-delay seconds forever and gets the bot throttled/banned.
+    if (!ctx.stable) {
+      this.attempt += 1;
     }
     this.connectedSince = null;
     if (info && info.message) {
@@ -484,6 +593,11 @@ class ConnectionManager {
     // Exactly one pending timer, always. Never stacks, never gets lost.
     if (this._reconnectTimer) {
       this._log("debug", "[Bot] Retry already scheduled - skipping duplicate");
+      return;
+    }
+    if (!this.autoReconnect) {
+      this._log("warn", "[Bot] auto-reconnect is disabled - staying disconnected until started manually");
+      this._setState(STATES.STOPPED, { reason: "auto-reconnect-disabled" });
       return;
     }
     const cat = (info && info.category) || "unknown";
@@ -536,7 +650,14 @@ class ConnectionManager {
         if (this.state === STATES.SHUTTING_DOWN || this.state === STATES.STOPPED) return;
         if (Date.now() < retryDeadline) { armRetryTick(); return; }
         this.nextRetryIn = null;
-        this._beginAttempt();
+        try {
+          this._beginAttempt();
+        } catch (e) {
+          // _beginAttempt must never be able to kill the retry loop.
+          this._log("error", `[Bot] Attempt crashed: ${(e && e.message) || e} - rescheduling`);
+          this.attempt += 1;
+          this._scheduleRetry({ type: "create-error", message: String((e && e.message) || e), category: "unknown" });
+        }
       }, tickMs);
     };
     armRetryTick();
@@ -579,6 +700,7 @@ class ConnectionManager {
 
   shutdown() {
     this.state = STATES.SHUTTING_DOWN;
+    if (this._watchdog) { clearInterval(this._watchdog); this._watchdog = null; }
     this._clearReconnectTimer();
     this._clearAllCtxTimers();
     this._teardownBot(this.generation);
@@ -592,6 +714,7 @@ class ConnectionManager {
       if (c.connectTimer) n++;
       if (c.stableTimer) n++;
       if (c.endWatchdog) n++;
+      if (c.idleTimer) n++;
     }
     return n;
   }

@@ -71,7 +71,7 @@ test("2. initial failure then successful retry", async () => {
 
 test("3. kicked followed by end schedules exactly ONE reconnect", async () => {
   let connectedHooks = 0;
-  const { m, created } = makeManager({ hooks: { onConnected: () => connectedHooks++ } });
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000 }, hooks: { onConnected: () => connectedHooks++ } });
   try {
     m.start();
     created[0].simulateSpawn();
@@ -161,7 +161,7 @@ test("7. old bot 'end' after replacement cannot kill the newer connection", asyn
 });
 
 test("8. rapid-fire disconnect events schedule only one retry", async () => {
-  const { m, created } = makeManager();
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000 } });
   try {
     m.start();
     created[0].simulateSpawn();
@@ -341,5 +341,85 @@ test("20. getStatus reports accurate dashboard fields", async () => {
   assert.equal(st.connected, true);
   assert.equal(st.generation, 1);
   assert.ok(st.sessionUptimeSec >= 0);
+  m.shutdown();
+});
+
+
+/* ---------------- reliability additions ---------------- */
+test("21. join-then-kick flapping grows the backoff (no tight loop)", async () => {
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000, stableAfterMs: 100000 } });
+  try {
+    m.start();
+    for (let i = 0; i < 3; i++) {
+      created[i].simulateSpawn();
+      created[i].simulateEnd("kicked right after join");
+      assert.equal(m.attempt, i + 1, "unstable session must count as a failure");
+      await m.waitForReconnecting(3000);
+    }
+  } finally { m.shutdown(); }
+});
+
+test("22. autoReconnect=false stays stopped after a disconnect", async () => {
+  const created = [];
+  const m = new ConnectionManager({
+    createFn: () => { const b = new MockBot("x"); created.push(b); return b; },
+    retry: FAST_RETRY, log: () => {}, autoReconnect: false,
+  });
+  m.start();
+  created[0].simulateEnd("bye");
+  assert.equal(m.state, STATES.STOPPED);
+  await sleep(150);
+  assert.equal(created.length, 1);
+  m.shutdown();
+});
+
+test("23. recover() forces a retry through the normal path", async () => {
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000 } });
+  try {
+    m.start();
+    created[0].simulateSpawn();
+    assert.equal(m.recover("test"), true);
+    assert.equal(m.state, STATES.WAITING_TO_RECONNECT);
+    await m.waitForReconnecting(2000);
+    assert.equal(created.length, 2);
+  } finally { m.shutdown(); }
+});
+
+test("24. health watchdog revives a lost retry timer", async () => {
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000, watchdogIntervalMs: 20, baseDelayMs: 100000, maxDelayMs: 100000, minDelayMs: 100000 } });
+  try {
+    m.start();
+    created[0].simulateEnd("down");
+    assert.equal(m.state, STATES.WAITING_TO_RECONNECT);
+    // simulate the retry timer being lost
+    clearTimeout(m._reconnectTimer); m._reconnectTimer = null;
+    await sleep(120);
+    assert.equal(created.length, 2, "watchdog must start a new attempt");
+  } finally { m.shutdown(); }
+});
+
+test("25. idle (silent) ONLINE connection is detected and reconnected", async () => {
+  const { EventEmitter } = require("events");
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000, idleTimeoutMs: 60, idleCheckMs: 10 } });
+  try {
+    m.start();
+    created[0]._client = new EventEmitter(); // real bots expose _client
+    created[0].simulateSpawn();
+    assert.equal(m.state, STATES.ONLINE);
+    await sleep(200);
+    assert.ok(created.length >= 2, "silent connection must trigger a reconnect");
+  } finally { m.shutdown(); }
+});
+
+test("26. stop() during teardown cannot leave a retry running", async () => {
+  const { m, created } = makeManager({ retry: { connectTimeoutMs: 100000 } });
+  m.start();
+  created[0].simulateSpawn();
+  created[0].end = function () { this.emit("end", "sync end"); }; // emits synchronously
+  m.stop();
+  assert.equal(m.state, STATES.STOPPED);
+  await sleep(150);
+  assert.equal(created.length, 1);
+  assert.equal(m._liveTimers(), 0);
   m.shutdown();
 });

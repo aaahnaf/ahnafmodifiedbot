@@ -29,6 +29,17 @@ We have made setup super easy! Check out the guide below:
 
 ---
 
+## 🛡️ Reliability design (v2.3)
+*   **Supervisor**: `index.js` starts a tiny parent process that restarts the bot if it crashes, runs out of memory, or its event loop hangs (heartbeat check). Set `NO_SUPERVISOR=1` to disable.
+*   **Connection manager**: one bot at a time, one retry timer, exponential backoff + jitter, throttle handling.
+*   **Dead-connection detection**: 90s with no packets (`utils.idle-timeout`) forces a reconnect; sockets are hard-closed so nothing leaks.
+*   **Self-healing watchdog**: every 15s checks the manager is not stuck (lost timer, orphaned attempt) and forces recovery.
+*   **Flapping protection**: join-then-kick loops grow the backoff instead of hammering the server.
+*   **Memory guard**: worker is recycled automatically if heap stays above 450 MB.
+*   Run `npm test` for the lifecycle tests.
+
+---
+
 ## ⚙️ Usage
 *   **Start**: Just turn on your Aternos server. The bot will join automatically.
 *   **Status**: Visit the Render URL to see a status dashboard.

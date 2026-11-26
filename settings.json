@@ -40,11 +40,12 @@
     "auto-reconnect": true,
     "auto-reconnect-delay": 3000,
     "min-reconnect-delay": 2000,
-    "max-reconnect-delay": 60000,
+    "max-reconnect-delay": 30000,
     "reconnect-jitter-ratio": 0.25,
     "throttle-penalty-delay": 60000,
-    "connection-timeout": 150000,
-    "stable-after": 30000
+    "connection-timeout": 90000,
+    "stable-after": 30000,
+    "idle-timeout": 90000
   },
   "movement": {
     "enabled": true,
