@@ -1,21 +1,26 @@
 {
   "name": "minecraft-afk-bot",
-  "version": "2.3.0",
-  "description": "Robust AFK bot for Minecraft servers with infinite uptime.",
+  "version": "2.4.0",
+  "description": "Robust AFK bot for Minecraft servers (Java + Bedrock) with infinite uptime.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --check index.js && node --check supervisor.js && node --test test/connectionManager.test.js"
+    "test": "node --check index.js && node --check supervisor.js && node --check bedrockBot.js && node --test test/connectionManager.test.js test/bedrockBot.test.js"
   },
   "author": "Lamgerr",
   "license": "MIT",
   "dependencies": {
+    "bedrock-protocol": "3.61.0",
     "express": "^4.18.1",
-    "minecraft-data": "^3.103.0",
+    "minecraft-data": "^3.119.0",
+    "minecraft-protocol": "^1.64.0",
     "mineflayer": "^4.34.0",
     "mineflayer-pathfinder": "^2.1.1"
   },
   "engines": {
     "node": ">=18"
+  },
+  "overrides": {
+    "prismarine-xbox-services": "https://codeload.github.com/PrismarineJS/prismarine-xbox-services/tar.gz/052a9676f514c5470a723651b1dbb1adcf238944"
   }
 }

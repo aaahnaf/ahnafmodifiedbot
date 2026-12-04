@@ -40,6 +40,25 @@ We have made setup super easy! Check out the guide below:
 
 ---
 
+## 🪨 Java vs Bedrock (read this if the bot "can't connect")
+
+The bot supports **both** editions. They use different protocols, so the bot must talk the same one as your server:
+
+| Edition | Protocol | Typical port | `settings.json` |
+|---|---|---|---|
+| Java | TCP | 25565 | `"edition": "java"` |
+| Bedrock | UDP (RakNet) | **19132** | `"edition": "bedrock"` |
+
+*   **Java without a port:** leave `"port": ""` blank. The bot then uses 25565 and follows the server's DNS SRV record, exactly like the normal Minecraft client (works for Falix-style `name.falix.gg` addresses). Only set a port if your host gives you one.
+*   `"edition": "auto"` probes the server as both and picks whichever answers.
+*   Port **19132 is Bedrock's default**. Pointing the Java client (mineflayer) at it can never work: it will just fail forever.
+*   Bedrock mode keeps the connection alive with chat messages and arm swings. Pathfinding, circle-walk, combat and beds are Java-only.
+*   If the Bedrock server has `online-mode=true` (the default) the bot is kicked with *notAuthenticated*. Either set `online-mode=false` in the server's `server.properties`, or set `"bot-account": {"type": "microsoft"}`: the log then shows a code to enter at microsoft.com/link, and the login is cached in `auth-cache/`.
+*   Optional: `server."bedrock-version"` forces a Bedrock protocol version (e.g. `"1.21.50"`).
+*   Install problems? The project ships an `.npmrc` (`ignore-scripts=true`) so the optional native RakNet addon is never compiled; the pure-JS backend is used.
+
+---
+
 ## ⚙️ Usage
 *   **Start**: Just turn on your Aternos server. The bot will join automatically.
 *   **Status**: Visit the Render URL to see a status dashboard.

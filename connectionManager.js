@@ -36,7 +36,9 @@ function classifyDisconnect(text) {
     return "auth";
   if (s.includes("invalid username or password") || s.includes("invalid credentials"))
     return "auth";
-  if (s.includes("whitelist")) return "whitelist";
+  // Bedrock disconnect screens ("disconnectionScreen.notAuthenticated" etc.)
+  if (s.includes("notauthenticated") || s.includes("not authenticated")) return "auth";
+  if (s.includes("whitelist") || s.includes("allowlist") || s.includes("notallowed")) return "whitelist";
   if (s.includes("banned") || s.includes("ban hammer") || s.includes("unauthorized ip"))
     return "ban";
   if (s.includes("version") && (s.includes("mismatch") || s.includes("outdated") || s.includes("not compatible") || s.includes("required")))
@@ -45,7 +47,7 @@ function classifyDisconnect(text) {
   // "Client ... out of date", "This server requires version X")
   if (s.includes("outdated") || s.includes("out of date") || s.includes("requires version") || s.includes("server requires"))
     return "version";
-  if (s.includes("no permission") || s.includes("server full") || s.includes("is full") || s.includes("you are already online"))
+  if (s.includes("no permission") || s.includes("server full") || s.includes("serverfull") || s.includes("is full") || s.includes("you are already online"))
     return "rejected";
   // Throttle detection (also matches legacy wasThrottled strings)
   if (s.includes("throttl") || s.includes("wait before reconnect") || s.includes("too fast") || s.includes("loginlimit"))

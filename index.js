@@ -188,7 +188,7 @@ app.get('/', (req, res) => {
               </div>
               <div class="stat-card">
                 <dt>Server address</dt>
-                <dd>${config.server.ip}</dd>
+                <dd>${config.server.ip}${config.server.port ? ":" + config.server.port : ""} (${currentEdition()})</dd>
                 <p class="stat-detail">Minecraft server hostname</p>
               </div>
             </dl>
@@ -1246,9 +1246,153 @@ function addInterval(callback, delay) {
   return id;
 }
 
+// ============================================================
+// EDITION HANDLING (Java vs Bedrock)
+// ============================================================
+// mineflayer only speaks JAVA edition (TCP). Bedrock servers (default port
+// 19132, UDP/RakNet) need a different client, so we pick one per connection:
+//   server.edition = "java" | "bedrock" | "auto" (default: probe the server)
+const { createBedrockBot, pingBedrock } = require("./bedrockBot");
+const nodePath = require("path");
+
+let detectedEdition = null; // set by detectEdition() when a probe succeeded
+
+function configuredEdition() {
+  const e = String(config.server.edition || "auto").toLowerCase();
+  return e === "java" || e === "bedrock" ? e : "auto";
+}
+
+function guessEditionFromPort() {
+  const port = Number(config.server.port);
+  return port === 19132 || port === 19133 ? "bedrock" : "java";
+}
+
+function currentEdition() {
+  const c = configuredEdition();
+  return c !== "auto" ? c : detectedEdition || guessEditionFromPort();
+}
+
+function withTimeout(promise, ms, label) {
+  let t;
+  const timeout = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(t));
+}
+
+// Probe the server as BOTH editions and report what answers. Safe to call any
+// time; never throws.
+// Java servers on shared hosts (Falix, Aternos...) are often reachable as just
+// "name.host.gg" with NO port: a DNS SRV record points at the real port. The
+// Java client only follows that record when no explicit port is given (25565).
+function portIsDefault() {
+  const p = Number(config.server.port);
+  return !p || p === 25565;
+}
+
+async function resolveJavaTarget() {
+  const host = config.server.ip;
+  const port = Number(config.server.port) || 25565;
+  if (!portIsDefault() || require("net").isIP(host)) return { host, port, viaSrv: false };
+  try {
+    const recs = await withTimeout(
+      require("dns").promises.resolveSrv(`_minecraft._tcp.${host}`), 5000, "SRV lookup");
+    if (recs && recs.length) return { host: recs[0].name, port: recs[0].port, viaSrv: true };
+  } catch (_) { /* no SRV record: use the host and default port */ }
+  return { host, port, viaSrv: false };
+}
+
+let detectInFlight = null;
+let lastDetectAt = 0;
+const DETECT_MIN_GAP_MS = 60000;
+
+function detectEdition() {
+  // One probe at a time; background re-probes at most once a minute.
+  if (detectInFlight) return detectInFlight;
+  detectInFlight = runDetect()
+    .catch(() => currentEdition())
+    .finally(() => { detectInFlight = null; lastDetectAt = Date.now(); });
+  return detectInFlight;
+}
+
+async function runDetect() {
+  const host = config.server.ip;
+  const port = Number(config.server.port) || 25565;
+  addLog(`[Detect] Probing ${host}:${port} as Bedrock (UDP) and Java (TCP)...`);
+
+  const probeBedrock = withTimeout(pingBedrock(host, port, 5000), 7000, "Bedrock ping")
+    .then((ad) => ({ ok: true, info: `"${ad.motd}" v${ad.version} ${ad.playersOnline}/${ad.playersMax} players` }))
+    .catch((e) => ({ ok: false, info: e.message }));
+
+  const jt = await resolveJavaTarget();
+  if (jt.viaSrv) addLog(`[Detect] SRV record: ${host} -> ${jt.host}:${jt.port}`);
+  const probeJava = withTimeout(
+    require("minecraft-protocol").ping({ host: jt.host, port: jt.port }),
+    7000,
+    "Java ping",
+  )
+    .then((r) => ({ ok: true, info: `${(r.version && r.version.name) || "?"} ${(r.players && r.players.online) ?? "?"}/${(r.players && r.players.max) ?? "?"} players` }))
+    .catch((e) => ({ ok: false, info: e.message }));
+
+  const [bed, jav] = await Promise.all([probeBedrock, probeJava]);
+  addLog(`[Detect] Bedrock: ${bed.ok ? "ANSWERED - " : "no answer - "}${bed.info}`);
+  addLog(`[Detect] Java:    ${jav.ok ? "ANSWERED - " : "no answer - "}${jav.info}`);
+
+  if (bed.ok && !jav.ok) detectedEdition = "bedrock";
+  else if (jav.ok && !bed.ok) detectedEdition = "java";
+  else if (bed.ok && jav.ok) detectedEdition = guessEditionFromPort();
+  else {
+    detectedEdition = null;
+    addLog(
+      `[Detect] Nothing answered at ${host}:${port}. The server may be offline/hibernating, the port may be wrong, ` +
+        `or this machine cannot reach it. Falling back to port-based guess: ${guessEditionFromPort()}. Will keep retrying.`,
+      "warn",
+    );
+    return currentEdition();
+  }
+  addLog(`[Detect] Edition: ${detectedEdition.toUpperCase()}`);
+  if (detectedEdition === "bedrock" && configuredEdition() === "auto") {
+    addLog('[Detect] Tip: set "server.edition": "bedrock" in settings.json to skip probing.');
+  }
+  return detectedEdition;
+}
+
 // ---- build ONE fresh bot instance per connection attempt (called by manager) ----
 function buildBot() {
-  addLog(`[Bot] Connecting to ${config.server.ip}:${config.server.port}`);
+  const edition = currentEdition();
+  addLog(`[Bot] Connecting to ${config.server.ip}${config.server.port ? ":" + config.server.port : ""} (${edition} edition)`);
+
+  // Auto mode and the last probe found nothing: re-probe in the background so the
+  // NEXT attempt uses the right client once the server is actually up.
+  if (configuredEdition() === "auto" && !detectedEdition && Date.now() - lastDetectAt > DETECT_MIN_GAP_MS) {
+    detectEdition();
+  }
+
+  if (edition === "bedrock") {
+    const acct = config["bot-account"];
+    const bedrockVersion =
+      config.server["bedrock-version"] && String(config.server["bedrock-version"]).trim() !== ""
+        ? String(config.server["bedrock-version"]).trim()
+        : undefined;
+    return createBedrockBot({
+      host: config.server.ip,
+      port: Number(config.server.port) || 19132,
+      username: acct.username,
+      // "offline" = no Xbox login (server needs online-mode=false). "microsoft" = real Xbox account.
+      offline: (acct.type || "offline") !== "microsoft",
+      version: bedrockVersion,
+      profilesFolder: nodePath.join(__dirname, "auth-cache"),
+      connectTimeoutMs: 15000,
+      log: (m) => addLog(m),
+    });
+  }
+
+  if (portIsDefault()) {
+    addLog(`[Bot] No port set - using the default (25565) and following the server's SRV record if it has one`);
+    resolveJavaTarget().then((t) => {
+      if (t.viaSrv) addLog(`[Bot] SRV record found: ${config.server.ip} -> ${t.host}:${t.port}`);
+    }).catch(() => {});
+  }
 
   // Version: respect explicit user configuration; empty string => auto-detect.
   const botVersion =
@@ -1312,12 +1456,17 @@ const manager = new ConnectionManager({
         `[Bot] [+] Successfully spawned on server! (Version: ${b.version})`,
       );
 
-      const mcData = require("minecraft-data")(b.version);
-      const defaultMove = new Movements(b, mcData);
-      defaultMove.allowFreeMotion = false;
-      defaultMove.canDig = false;
-      defaultMove.liquidCost = 1000;
-      defaultMove.fallDamageCost = 1000;
+      // minecraft-data / pathfinder movements are Java-only; Bedrock gets a reduced module set.
+      let mcData = null;
+      let defaultMove = null;
+      if (!b.isBedrock) {
+        mcData = require("minecraft-data")(b.version);
+        defaultMove = new Movements(b, mcData);
+        defaultMove.allowFreeMotion = false;
+        defaultMove.canDig = false;
+        defaultMove.liquidCost = 1000;
+        defaultMove.fallDamageCost = 1000;
+      }
 
       initializeModules(b, mcData, defaultMove);
 
@@ -1353,6 +1502,17 @@ const manager = new ConnectionManager({
     },
     onStable: (b) => onStableConnection(b),
     onDisconnected: (info) => {
+      const why = String((info && info.message) || "").toLowerCase();
+      if (why.includes("notauthenticated") || why.includes("not authenticated")) {
+        addLog(
+          "[Hint] The server requires a Microsoft/Xbox login. Either set server online-mode=false " +
+            '(server.properties), or set "bot-account.type" to "microsoft" and sign in with the code shown in the log.',
+          "warn",
+        );
+      }
+      if (why.includes("allowlist") || why.includes("whitelist") || why.includes("notallowed")) {
+        addLog(`[Hint] The bot is not on the server allow-list: add "${config["bot-account"].username}".`, "warn");
+      }
       botState.lastDisconnectReason =
         manager.lastDisconnectReason || info.message || "Unknown reason";
       botState.reconnectAttempts = manager.attempt;
@@ -1495,6 +1655,21 @@ function initializeModules(currentBot, mcData, defaultMove) {
         );
       });
     }
+  }
+
+  // ---------- BEDROCK: reduced module set ----------
+  // Pathfinding, movement, combat and bed modules rely on mineflayer's Java world
+  // model and do not exist on Bedrock. Keep the connection alive with periodic
+  // arm swings + the chat messages above.
+  if (currentBot.isBedrock) {
+    if (config.utils["anti-afk"] && config.utils["anti-afk"].enabled) {
+      addInterval(() => {
+        try { currentBot.swingArm(); botState.lastActivity = Date.now(); } catch (e) {}
+      }, 20000 + Math.floor(Math.random() * 20000));
+    }
+    if (config.modules.chat) chatModule(currentBot);
+    addLog("[Modules] Bedrock mode: anti-AFK, chat and auth active (movement/combat modules are Java-only)");
+    return;
   }
 
   // ---------- MOVE TO POSITION ----------
@@ -2116,15 +2291,21 @@ process.on("SIGINT", () => {
 addLog("=" .repeat(50));
 addLog("  Minecraft AFK Bot v2.6 - Reliable Connection Manager Edition");
 addLog("=" .repeat(50));
-addLog(`Server: ${config.server.ip}:${config.server.port}`);
-addLog(`Version: ${config.server.version || "(auto-detect)"}`);
+addLog(`Server: ${config.server.ip}${config.server.port ? ":" + config.server.port : " (no port - default/SRV)"}`);
+addLog(`Edition: ${configuredEdition()}${configuredEdition() === "auto" ? " (will probe the server)" : ""}`);
+addLog(`Version: ${config.server.version || config.server["bedrock-version"] || "(auto-detect)"}`);
 addLog(
   `Auto-Reconnect: ${config.utils["auto-reconnect"] ? "Enabled" : "Disabled (manual start only)"}`,
 );
 addLog("=" .repeat(50));
 
 if (config.utils["auto-reconnect"]) {
-  manager.start();
+  // In auto mode, find out which edition the server speaks BEFORE the first
+  // attempt so we do not waste it on the wrong client.
+  const first = configuredEdition() === "auto" ? detectEdition() : Promise.resolve();
+  first.catch(() => {}).then(() => {
+    if (!shuttingDown) manager.start();
+  });
 } else {
   // Auto-reconnect disabled: don't connect on boot; dashboard/!start can begin later.
   addLog("[Bot] auto-reconnect disabled - use the dashboard Start button to connect");
